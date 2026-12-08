@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Cross-compile check
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: go build -trimpath -o /dev/null ./cmd/tabbysync
+
+      - name: Shell syntax check
+        run: bash -n deploy/install.sh
+
+  install-script:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm-slim
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install runtime prerequisites
+        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates python3
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Test deploy/install.sh end-to-end
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'kill "${srv_pid:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+          # Build two release archives matching .github/workflows/release.yml layout.
+          for ver in v0.0.1-test v0.0.2-test; do
+            dir="$work/srv/Skimige/tabby-sync-server/releases/download/$ver"
+            stage="$work/stage_$ver"
+            mkdir -p "$dir" "$stage/deploy"
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+              -trimpath -ldflags "-s -w -X main.version=$ver" \
+              -o "$stage/tabbysync" ./cmd/tabbysync
+            cp LICENSE README.md README.zh-CN.md .env.example "$stage/"
+            cp deploy/tabbysync.service deploy/Caddyfile "$stage/deploy/"
+            archive="tabbysync_${ver}_linux_amd64.tar.gz"
+            tar -C "$stage" -czf "$dir/$archive" .
+            (cd "$dir" && sha256sum "$archive" > SHA256SUMS.txt)
+          done
+
+          # Mock systemctl to record unit lifecycle calls inside the container.
+          cat <<'EOF' > /usr/local/bin/systemctl
+          #!/usr/bin/env bash
+          echo "$*" >> /tmp/systemctl.log
+          if [[ "${1:-}" == "is-active" ]]; then
+            [[ -f /tmp/tabbysync.active ]]
+            exit $?
+          fi
+          exit 0
+          EOF
+          chmod +x /usr/local/bin/systemctl
+
+          # Serve mock GitHub releases + 302 /releases/latest redirect.
+          python3 - "$work/srv" <<'PY' &
+          import http.server, os, sys
+          root = sys.argv[1]
+          class H(http.server.SimpleHTTPRequestHandler):
+              def __init__(self, *a, **kw):
+                  super().__init__(*a, directory=root, **kw)
+              def do_GET(self):
+                  if self.path == "/Skimige/tabby-sync-server/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", "/Skimige/tabby-sync-server/releases/tag/v0.0.1-test")
+                      self.end_headers()
+                      return
+                  if self.path.startswith("/Skimige/tabby-sync-server/releases/tag/"):
+                      self.send_response(200)
+                      self.end_headers()
+                      return
+                  super().do_GET()
+              def log_message(self, *a):
+                  pass
+          http.server.HTTPServer(("127.0.0.1", 18080), H).serve_forever()
+          PY
+          srv_pid=$!
+          sleep 1
+
+          # 1. Non-root invocation must fail cleanly.
+          if su -s /bin/bash nobody -c "bash deploy/install.sh" 2>/dev/null; then
+            echo "expected non-root install to fail" >&2
+            exit 1
+          fi
+
+          # 2. Fresh install resolving latest via 302 redirect.
+          GITHUB_URL="http://127.0.0.1:18080" bash deploy/install.sh
+          test "$(/opt/tabbysync/tabbysync version)" = "v0.0.1-test"
+          test "$(stat -c '%U:%G %a' /opt/tabbysync/data)" = "tabbysync:tabbysync 700"
+          test "$(stat -c '%U:%G %a' /etc/tabbysync/tabbysync.env)" = "root:tabbysync 640"
+          test "$(stat -c '%U:%G %a' /etc/systemd/system/tabbysync.service)" = "root:root 644"
+          su -s /bin/sh tabbysync -c '/opt/tabbysync/tabbysync user add alice -db /opt/tabbysync/data/tabbysync.db'
+          grep -qx 'daemon-reload' /tmp/systemctl.log
+          ! grep -q 'restart tabbysync.service' /tmp/systemctl.log
+
+          # 3. Corrupted archive must fail checksum verification without replacing binary.
+          v2="$work/srv/Skimige/tabby-sync-server/releases/download/v0.0.2-test/tabbysync_v0.0.2-test_linux_amd64.tar.gz"
+          cp "$v2" "$v2.good"
+          printf 'tamper' >> "$v2"
+          if GITHUB_URL="http://127.0.0.1:18080" VERSION="v0.0.2-test" bash deploy/install.sh; then
+            echo "expected checksum mismatch to fail" >&2
+            exit 1
+          fi
+          test "$(/opt/tabbysync/tabbysync version)" = "v0.0.1-test"
+          mv "$v2.good" "$v2"
+
+          # 4. In-place upgrade while service is active preserves env & DB and restarts service.
+          sed -i 's/127.0.0.1:8080/127.0.0.1:9999/' /etc/tabbysync/tabbysync.env
+          touch /tmp/tabbysync.active
+          GITHUB_URL="http://127.0.0.1:18080" VERSION="v0.0.2-test" bash deploy/install.sh
+          test "$(/opt/tabbysync/tabbysync version)" = "v0.0.2-test"
+          grep -q '127.0.0.1:9999' /etc/tabbysync/tabbysync.env
+          su -s /bin/sh tabbysync -c '/opt/tabbysync/tabbysync user list -db /opt/tabbysync/data/tabbysync.db' | grep -qw alice
+          grep -qx 'restart tabbysync.service' /tmp/systemctl.log

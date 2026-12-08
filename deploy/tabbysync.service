@@ -1,0 +1,24 @@
+[Unit]
+Description=Tabby config sync server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tabbysync
+Group=tabbysync
+WorkingDirectory=/opt/tabbysync
+EnvironmentFile=/etc/tabbysync/tabbysync.env
+ExecStart=/opt/tabbysync/tabbysync serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/tabbysync/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

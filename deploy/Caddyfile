@@ -1,0 +1,4 @@
+# Caddy terminates TLS with automatic certificates while tabbysync listens on loopback HTTP.
+sync.example.com {
+	reverse_proxy 127.0.0.1:8080
+}

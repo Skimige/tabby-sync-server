@@ -1,0 +1,12 @@
+# Build artifacts
+/tabbysync
+/tabbysync.exe
+
+# Runtime data
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Local configuration
+.env
